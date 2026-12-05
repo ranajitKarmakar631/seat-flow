@@ -1,0 +1,90 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: seatflow-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: seatflow
+      POSTGRES_USER: seatflow
+      POSTGRES_PASSWORD: seatflow
+    ports: ["5432:5432"]
+    volumes: ["seatflow_postgres_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U seatflow -d seatflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: seatflow-redis
+    restart: unless-stopped
+    ports: ["6379:6379"]
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["seatflow_redis_data:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: .
+    env_file: .env
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgres://seatflow:seatflow@postgres:5432/seatflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["npm", "run", "migrate:prod"]
+
+  api:
+    build: .
+    container_name: seatflow-api
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgres://seatflow:seatflow@postgres:5432/seatflow
+      REDIS_URL: redis://redis:6379
+    ports: ["4000:4000"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    command: ["npm", "run", "start"]
+
+  seed:
+    build: .
+    profiles: ["tools"]
+    env_file: .env
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgres://seatflow:seatflow@postgres:5432/seatflow
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: ["npm", "run", "seed:prod"]
+
+  worker:
+    build: .
+    container_name: seatflow-worker
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgres://seatflow:seatflow@postgres:5432/seatflow
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    command: ["npm", "run", "start:worker"]
+
+volumes:
+  seatflow_postgres_data:
+  seatflow_redis_data:
