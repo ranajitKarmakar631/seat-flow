@@ -1,5 +1,4 @@
 import { createHash, randomBytes } from "node:crypto";
-import { Prisma } from "@prisma/client";
 import bcrypt from "bcryptjs";
 import { logger } from "../../config/logger.js";
 import { prisma } from "../../db/prisma.js";
@@ -104,10 +103,8 @@ export async function login(input: LoginDto): Promise<AuthResponseDto> {
 
 export async function refresh(input: RefreshDto): Promise<AuthResponseDto> {
   const key = REDIS_KEYS.refreshToken(hashToken(input.refreshToken));
-  const userId = await redis.get(key);
+  const userId = await redis.getdel(key);
   if (!userId) throw unauthorized("Invalid or expired refresh token");
-
-  await redis.del(key);
 
   const user = await prisma.user.findUnique({
     where: { id: userId },
@@ -176,7 +173,7 @@ export async function forgotPassword(input: ForgotPasswordDto): Promise<void> {
 
 export async function resetPassword(input: ResetPasswordDto): Promise<void> {
   const key = REDIS_KEYS.passwordResetToken(hashToken(input.token));
-  const userId = await redis.get(key);
+  const userId = await redis.getdel(key);
   if (!userId) throw badRequest("Invalid or expired password reset token");
 
   const passwordHash = await bcrypt.hash(input.password, 12);
@@ -185,14 +182,13 @@ export async function resetPassword(input: ResetPasswordDto): Promise<void> {
     data: { passwordHash },
   });
   if (!updated.count) throw notFound("User not found");
-  await redis.del(key);
 }
 
 export async function updateProfile(
   userId: string,
   input: UpdateProfileDto,
 ): Promise<AuthUser> {
-  const data: Prisma.UserUpdateInput = {};
+  const data: { name?: string; email?: string } = {};
   if (input.name !== undefined) data.name = input.name;
   if (input.email !== undefined) data.email = input.email;
 

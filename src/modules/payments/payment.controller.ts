@@ -18,10 +18,13 @@ export async function handleStripeWebhook(
   if (env.PAYMENT_PROVIDER !== "stripe")
     throw badRequest("Stripe webhooks are not enabled");
   const event = verifyStripeWebhook(rawBody, signature) as {
-    id: string;
-    type: string;
-    data: { object: { id: string } };
+    id?: string;
+    type?: string;
+    data?: { object?: { id?: string } };
   };
+  if (!event?.id || !event?.type || !event?.data?.object?.id) {
+    throw badRequest("Invalid Stripe webhook payload");
+  }
   await processPaymentEvent({
     provider: "stripe",
     eventId: event.id,

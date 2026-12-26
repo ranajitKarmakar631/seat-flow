@@ -23,8 +23,41 @@ export function initializeSocketServer(httpServer: HttpServer): Server {
   if (redis.status === "ready") {
     const pubClient = redis.duplicate();
     const subClient = redis.duplicate();
+    pubClient.on("error", (error) =>
+      logger.error({ err: error }, "Socket.IO Redis pubClient error"),
+    );
+    subClient.on("error", (error) =>
+      logger.error({ err: error }, "Socket.IO Redis subClient error"),
+    );
     auxiliaryRedisClients.push(pubClient, subClient);
     io.adapter(createAdapter(pubClient, subClient));
+
+    const workerSubscriber = redis.duplicate();
+    workerSubscriber.on("error", (error) =>
+      logger.error({ err: error }, "Socket.IO workerSubscriber error"),
+    );
+    auxiliaryRedisClients.push(workerSubscriber);
+    void workerSubscriber
+      .subscribe(REDIS_KEYS.workerRealtimeChannel)
+      .catch((error) =>
+        logger.error(
+          { err: error },
+          "Realtime worker channel subscription failed",
+        ),
+      );
+    workerSubscriber.on("message", (channel, message) => {
+      if (channel !== REDIS_KEYS.workerRealtimeChannel) return;
+      try {
+        const payload = JSON.parse(message) as {
+          eventId: string;
+          seats: Array<{ seatId: string; status: string }>;
+          occurredAt: string;
+        };
+        io?.local.to(`event:${payload.eventId}`).emit("seats:updated", payload);
+      } catch (error) {
+        logger.warn({ err: error }, "Invalid realtime worker message");
+      }
+    });
   } else {
     logger.warn(
       "Socket.IO Redis adapter not attached; realtime broadcasts are local to this API instance",
@@ -39,31 +72,6 @@ export function initializeSocketServer(httpServer: HttpServer): Server {
       next();
     } catch {
       next(new Error("Invalid socket authentication token"));
-    }
-  });
-
-  const workerSubscriber = redis.duplicate();
-  auxiliaryRedisClients.push(workerSubscriber);
-  void workerSubscriber
-    .subscribe(REDIS_KEYS.workerRealtimeChannel)
-    .catch((error) =>
-      logger.error(
-        { err: error },
-        "Realtime worker channel subscription failed",
-      ),
-    );
-  workerSubscriber.on("message", (channel, message) => {
-    if (channel !== REDIS_KEYS.workerRealtimeChannel) return;
-    try {
-      const payload = JSON.parse(message) as {
-        eventId: string;
-        seats: Array<{ seatId: string; status: string }>;
-        occurredAt: string;
-      };
-      // Each API node emits only to its local sockets. The Socket.IO Redis adapter is not re-entered.
-      io?.local.to(`event:${payload.eventId}`).emit("seats:updated", payload);
-    } catch (error) {
-      logger.warn({ err: error }, "Invalid realtime worker message");
     }
   });
 

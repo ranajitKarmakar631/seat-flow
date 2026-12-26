@@ -68,6 +68,11 @@ export async function createSeatHold(
       },
     });
     if (previous) {
+      if (previous.eventId !== eventId) {
+        throw conflict(
+          "Idempotency-Key was already used for a different event",
+        );
+      }
       return {
         booking: serializeBookingRecord(previous),
         created: false as const,

@@ -374,10 +374,20 @@ export async function processPaymentEvent(input: {
   });
 
   if (result.duplicate) return { processed: false, duplicate: true };
-  for (const update of result.updates)
-    publishSeatUpdates(update.eventId, [
-      { seatId: update.seatId, status: update.status },
-    ]);
+  if (result.updates.length) {
+    const updatesByEvent = new Map<
+      string,
+      Array<{ seatId: string; status: string }>
+    >();
+    for (const update of result.updates) {
+      const list = updatesByEvent.get(update.eventId) ?? [];
+      list.push({ seatId: update.seatId, status: update.status });
+      updatesByEvent.set(update.eventId, list);
+    }
+    for (const [eventId, seats] of updatesByEvent) {
+      publishSeatUpdates(eventId, seats);
+    }
+  }
   if (
     "confirmedUserId" in result &&
     result.confirmedUserId &&

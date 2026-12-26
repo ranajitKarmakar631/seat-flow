@@ -23,7 +23,12 @@ export function signAccessToken(user: AuthUser): string {
 }
 
 export function verifyAccessToken(token: string): AuthUser {
-  const payload = jwt.verify(token, env.JWT_SECRET) as TokenPayload;
+  let payload: TokenPayload;
+  try {
+    payload = jwt.verify(token, env.JWT_SECRET) as TokenPayload;
+  } catch {
+    throw unauthorized("Invalid or expired access token");
+  }
   if (!payload.sub || !payload.email || !payload.role)
     throw unauthorized("Invalid access token");
   return {

@@ -141,10 +141,12 @@ export function verifyStripeWebhook(
     .filter(([key]) => key === "v1")
     .map(([, value]) => value)
     .filter((v): v is string => Boolean(v));
+  const timestampNumber = Number(timestamp);
   if (
     !timestamp ||
     !signatures.length ||
-    Math.abs(Date.now() / 1000 - Number(timestamp)) > 300
+    !Number.isFinite(timestampNumber) ||
+    Math.abs(Date.now() / 1000 - timestampNumber) > 300
   ) {
     throw new AppError(
       400,
