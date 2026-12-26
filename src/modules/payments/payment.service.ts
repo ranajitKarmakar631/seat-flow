@@ -54,17 +54,52 @@ export async function createPaymentIntent(bookingId: string, userId: string) {
     currency: booking.currency,
   });
 
-  const saved = await prisma.$transaction(
-    async (tx: Prisma.TransactionClient) => {
-    const updated = await tx.payment.updateMany({
-      where: { bookingId, status: "INITIATED" },
-      data: {
-        providerPaymentId: intent.providerPaymentId,
-        clientSecret: intent.clientSecret,
+  let saved;
+  try {
+    saved = await prisma.$transaction(
+      async (tx: Prisma.TransactionClient) => {
+        const updated = await tx.payment.updateMany({
+          where: { bookingId, status: "INITIATED" },
+          data: {
+            providerPaymentId: intent.providerPaymentId,
+            clientSecret: intent.clientSecret,
+          },
+        });
+        if (updated.count > 0) {
+          return tx.payment.findUniqueOrThrow({
+            where: { bookingId },
+            select: {
+              id: true,
+              provider: true,
+              providerPaymentId: true,
+              clientSecret: true,
+              status: true,
+            },
+          });
+        }
+        return tx.payment.create({
+          data: {
+            bookingId,
+            provider: paymentProvider.name,
+            providerPaymentId: intent.providerPaymentId,
+            amountMinor: booking.totalAmountMinor,
+            currency: booking.currency,
+            status: "INITIATED",
+            clientSecret: intent.clientSecret,
+          },
+          select: {
+            id: true,
+            provider: true,
+            providerPaymentId: true,
+            clientSecret: true,
+            status: true,
+          },
+        });
       },
-    });
-    if (updated.count > 0) {
-      return tx.payment.findUniqueOrThrow({
+    );
+  } catch (error) {
+    if ((error as { code?: string } | null)?.code === "P2002") {
+      saved = await prisma.payment.findUniqueOrThrow({
         where: { bookingId },
         select: {
           id: true,
@@ -74,42 +109,13 @@ export async function createPaymentIntent(bookingId: string, userId: string) {
           status: true,
         },
       });
-    }
-    try {
-      return await tx.payment.create({
-        data: {
-          bookingId,
-          provider: paymentProvider.name,
-          providerPaymentId: intent.providerPaymentId,
-          amountMinor: booking.totalAmountMinor,
-          currency: booking.currency,
-          status: "INITIATED",
-          clientSecret: intent.clientSecret,
-        },
-        select: {
-          id: true,
-          provider: true,
-          providerPaymentId: true,
-          clientSecret: true,
-          status: true,
-        },
-      });
-    } catch (error) {
-      if ((error as { code?: string } | null)?.code === "P2002") {
-        return tx.payment.findUniqueOrThrow({
-          where: { bookingId },
-          select: {
-            id: true,
-            provider: true,
-            providerPaymentId: true,
-            clientSecret: true,
-            status: true,
-          },
-        });
+      if (saved.status !== "INITIATED") {
+        throw conflict("This payment attempt is no longer active");
       }
+    } else {
       throw error;
     }
-  });
+  }
 
   return {
     paymentId: saved.id,
@@ -281,6 +287,7 @@ export async function processPaymentEvent(input: {
     const reservationStillValid =
       booking.status === "PENDING_PAYMENT" &&
       new Date(booking.expires_at).getTime() > Date.now() &&
+      itemCount > 0 &&
       heldSeats.length === itemCount;
 
     if (reservationStillValid) {
@@ -337,6 +344,13 @@ export async function processPaymentEvent(input: {
         confirmedUserId: booking.user_id,
         bookingId: booking.id,
       };
+    }
+
+    if (
+      booking.status === "REFUNDED" ||
+      booking.status === "REFUND_PENDING"
+    ) {
+      return { duplicate: false, updates, refund: null };
     }
 
     // Payment succeeded after the hold expired or was lost. Never steal a seat from a newer reservation.

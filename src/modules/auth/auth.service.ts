@@ -31,6 +31,15 @@ function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 async function issueSession(user: AuthUser): Promise<AuthResponseDto> {
   const refreshToken = randomBytes(32).toString("hex");
   await redis.set(
@@ -154,7 +163,7 @@ export async function forgotPassword(input: ForgotPasswordDto): Promise<void> {
       category: "AUTH_OTP",
       to: user.email,
       subject: "SeatFlow Password Reset",
-      html: `<p>Hi ${user.name},</p><p>Use the following token to reset your SeatFlow password (valid for 15 minutes):</p><p><code>${token}</code></p>`,
+      html: `<p>Hi ${escapeHtml(user.name)},</p><p>Use the following token to reset your SeatFlow password (valid for 15 minutes):</p><p><code>${token}</code></p>`,
       text: `Hi ${user.name},\n\nUse the following token to reset your SeatFlow password (valid for 15 minutes):\n\n${token}\n`,
     });
   } catch (error) {

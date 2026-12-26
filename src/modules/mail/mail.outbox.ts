@@ -119,7 +119,7 @@ export async function claimOutboxBatch(
   const result = await pool.query<OutboxEmailRow>(
     `WITH due AS (
        SELECT id
-       FROM email_outox
+       FROM email_outbox
        WHERE (status = 'PENDING' AND next_attempt_at <= NOW())
           OR (status = 'FAILED' AND attempts < max_attempts AND next_attempt_at <= NOW())
           OR (status = 'SENDING' AND lock_expires_at <= NOW())

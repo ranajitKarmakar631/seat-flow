@@ -53,6 +53,8 @@ export async function createSeatHold(
 ) {
   if (!idempotencyKey || idempotencyKey.length > 150)
     throw badRequest("A valid Idempotency-Key header is required");
+  if (!seatIds.length)
+    throw badRequest("At least one seat ID is required");
   if (new Set(seatIds).size !== seatIds.length)
     throw conflict("Duplicate seat IDs are not allowed");
 
@@ -97,6 +99,7 @@ export async function createSeatHold(
     const now = new Date();
     await tx.eventSeat.updateMany({
       where: {
+        eventId,
         id: { in: seatIds },
         status: "HELD",
         holdExpiresAt: { lte: now },

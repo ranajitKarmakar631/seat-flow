@@ -22,14 +22,23 @@ export async function listVenues(): Promise<VenueSummaryDto[]> {
     orderBy: { createdAt: "desc" },
     take: 100,
   });
-  return venues.map((venue) => ({
-    id: venue.id,
-    name: venue.name,
-    address: venue.address,
-    city: venue.city,
-    country: venue.country,
-    seat_count: venue._count.venueSeats,
-  }));
+  return venues.map(
+    (venue: {
+      id: string;
+      name: string;
+      address: string;
+      city: string;
+      country: string;
+      _count: { venueSeats: number };
+    }) => ({
+      id: venue.id,
+      name: venue.name,
+      address: venue.address,
+      city: venue.city,
+      country: venue.country,
+      seat_count: venue._count.venueSeats,
+    }),
+  );
 }
 
 export async function getVenue(venueId: string): Promise<VenueDetailDto> {
@@ -62,13 +71,21 @@ export async function getVenue(venueId: string): Promise<VenueDetailDto> {
     created_by: venue.createdBy,
     created_at: venue.createdAt,
     updated_at: venue.createdAt,
-    seats: venue.venueSeats.map((seat) => ({
-      id: seat.id,
-      section: seat.section,
-      row_label: seat.rowLabel,
-      seat_number: seat.seatNumber,
-      seat_type: seat.seatType,
-    })),
+    seats: venue.venueSeats.map(
+      (seat: {
+        id: string;
+        section: string;
+        rowLabel: string;
+        seatNumber: string;
+        seatType: string;
+      }) => ({
+        id: seat.id,
+        section: seat.section,
+        row_label: seat.rowLabel,
+        seat_number: seat.seatNumber,
+        seat_type: seat.seatType,
+      }),
+    ),
   };
 }
 

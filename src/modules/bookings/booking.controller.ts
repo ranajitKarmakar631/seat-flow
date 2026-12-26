@@ -22,8 +22,12 @@ export async function listMyBookings(
   req: Request,
   res: Response,
 ): Promise<void> {
-  const page = Math.max(1, Number(req.query.page ?? 1));
-  const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 20)));
+  const rawPage = Number(req.query.page ?? 1);
+  const rawLimit = Number(req.query.limit ?? 20);
+  const page = Number.isFinite(rawPage) ? Math.max(1, Math.trunc(rawPage)) : 1;
+  const limit = Number.isFinite(rawLimit)
+    ? Math.min(100, Math.max(1, Math.trunc(rawLimit)))
+    : 20;
   const data = await bookingService.listMyBookings(req.user!.id, page, limit);
   res.json({ success: true, data, page, limit });
 }

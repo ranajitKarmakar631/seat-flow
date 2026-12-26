@@ -79,8 +79,15 @@ export function initializeSocketServer(httpServer: HttpServer): Server {
       ) => {
         try {
           const eventId = payload?.eventId;
-          if (!eventId || typeof eventId !== "string")
-            throw new Error("eventId is required");
+          if (
+            !eventId ||
+            typeof eventId !== "string" ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+              eventId,
+            )
+          ) {
+            throw new Error("Valid eventId is required");
+          }
           const result = await pool.query(
             "SELECT id FROM events WHERE id=$1 AND status='PUBLISHED'",
             [eventId],

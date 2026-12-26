@@ -40,7 +40,7 @@ export async function createEvent(input: CreateEventDto, createdBy: string) {
       },
     });
     await tx.eventSeat.createMany({
-      data: seats.map((seat) => ({
+      data: seats.map((seat: { id: string }) => ({
         eventId,
         venueSeatId: seat.id,
         priceMinor: BigInt(input.defaultPriceMinor),
@@ -57,7 +57,7 @@ export async function createEvent(input: CreateEventDto, createdBy: string) {
 
 export async function listEvents(filters: ListEventFilters) {
   const now = new Date();
-  const startsAtFilter: Prisma.DateTimeFilter<"Event"> = { gte: now };
+  const startsAtFilter: { gte: Date; lte?: Date } = { gte: now };
   if (filters.from) {
     const fromDate = new Date(filters.from);
     if (fromDate > now) startsAtFilter.gte = fromDate;
@@ -66,22 +66,22 @@ export async function listEvents(filters: ListEventFilters) {
     startsAtFilter.lte = new Date(filters.to);
   }
 
-  const where: Prisma.EventWhereInput = {
-    status: "PUBLISHED",
+  const where = {
+    status: "PUBLISHED" as const,
     startsAt: startsAtFilter,
     ...(filters.q
       ? {
           OR: [
-            { name: { contains: filters.q, mode: "insensitive" } },
-            { performerName: { contains: filters.q, mode: "insensitive" } },
+            { name: { contains: filters.q, mode: "insensitive" as const } },
+            { performerName: { contains: filters.q, mode: "insensitive" as const } },
           ],
         }
       : {}),
     ...(filters.category
-      ? { category: { equals: filters.category, mode: "insensitive" } }
+      ? { category: { equals: filters.category, mode: "insensitive" as const } }
       : {}),
     ...(filters.city
-      ? { venue: { city: { equals: filters.city, mode: "insensitive" } } }
+      ? { venue: { city: { equals: filters.city, mode: "insensitive" as const } } }
       : {}),
   };
 
@@ -102,7 +102,7 @@ export async function listEvents(filters: ListEventFilters) {
     }),
   ]);
 
-  const eventIds = events.map((event) => event.id);
+  const eventIds = events.map((event: { id: string }) => event.id);
   const availableCounts = eventIds.length
     ? await prisma.eventSeat.groupBy({
         by: ["eventId"],
@@ -116,27 +116,50 @@ export async function listEvents(filters: ListEventFilters) {
         _count: { _all: true },
       })
     : [];
-  const availableByEvent = new Map(
-    availableCounts.map((row) => [row.eventId, row._count._all]),
+  const availableByEvent = new Map<string, number>(
+    availableCounts.map(
+      (row: { eventId: string; _count: { _all: number } }) => [
+        row.eventId,
+        row._count._all,
+      ],
+    ),
   );
 
   return {
-    items: events.map((event) => ({
-      id: event.id,
-      name: event.name,
-      description: event.description,
-      category: event.category,
-      performer_name: event.performerName,
-      starts_at: event.startsAt,
-      ends_at: event.endsAt,
-      currency: event.currency,
-      venue_id: event.venue.id,
-      venue_name: event.venue.name,
-      city: event.venue.city,
-      country: event.venue.country,
-      total_seats: event._count.eventSeats,
-      available_seats: availableByEvent.get(event.id) ?? 0,
-    })),
+    items: events.map(
+      (event: {
+        id: string;
+        name: string;
+        description: string;
+        category: string;
+        performerName: string | null;
+        startsAt: Date;
+        endsAt: Date | null;
+        currency: string;
+        venue: {
+          id: string;
+          name: string;
+          city: string;
+          country: string;
+        };
+        _count: { eventSeats: number };
+      }) => ({
+        id: event.id,
+        name: event.name,
+        description: event.description,
+        category: event.category,
+        performer_name: event.performerName,
+        starts_at: event.startsAt,
+        ends_at: event.endsAt,
+        currency: event.currency,
+        venue_id: event.venue.id,
+        venue_name: event.venue.name,
+        city: event.venue.city,
+        country: event.venue.country,
+        total_seats: event._count.eventSeats,
+        available_seats: availableByEvent.get(event.id) ?? 0,
+      }),
+    ),
     page: filters.page,
     limit: filters.limit,
     total,
@@ -206,20 +229,33 @@ export async function getEventSeats(eventId: string) {
     ],
   });
 
-  return seats.map((seat) => ({
-    id: seat.id,
-    price_minor: seat.priceMinor.toString(),
-    status: seat.status,
-    display_status:
-      seat.status === "HELD" &&
-      seat.holdExpiresAt &&
-      seat.holdExpiresAt <= now
-        ? "AVAILABLE"
-        : seat.status,
-    section: seat.venueSeat.section,
-    row_label: seat.venueSeat.rowLabel,
-    seat_number: seat.venueSeat.seatNumber,
-    seat_type: seat.venueSeat.seatType,
-    hold_expires_at: seat.holdExpiresAt,
-  }));
+  return seats.map(
+    (seat: {
+      id: string;
+      priceMinor: bigint;
+      status: string;
+      holdExpiresAt: Date | null;
+      venueSeat: {
+        section: string;
+        rowLabel: string;
+        seatNumber: string;
+        seatType: string;
+      };
+    }) => ({
+      id: seat.id,
+      price_minor: seat.priceMinor.toString(),
+      status: seat.status,
+      display_status:
+        seat.status === "HELD" &&
+        seat.holdExpiresAt &&
+        seat.holdExpiresAt <= now
+          ? "AVAILABLE"
+          : seat.status,
+      section: seat.venueSeat.section,
+      row_label: seat.venueSeat.rowLabel,
+      seat_number: seat.venueSeat.seatNumber,
+      seat_type: seat.venueSeat.seatType,
+      hold_expires_at: seat.holdExpiresAt,
+    }),
+  );
 }
