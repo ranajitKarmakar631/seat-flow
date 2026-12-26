@@ -1,6 +1,6 @@
+import { Prisma } from "@prisma/client";
 import { logger } from "../../config/logger.js";
-import { pool } from "../../db/pool.js";
-import { withTransaction } from "../../db/transaction.js";
+import { prisma } from "../../db/prisma.js";
 import { MailService } from "../mail/mail.service.js";
 import { conflict, forbidden, notFound } from "../../shared/errors.js";
 import { newTicketCode } from "../../shared/ids.js";
@@ -8,41 +8,44 @@ import { publishSeatUpdates, publishUserEvent } from "../../realtime/socket.js";
 import { paymentProvider } from "./payment.provider.js";
 
 export async function createPaymentIntent(bookingId: string, userId: string) {
-  const bookingResult = await pool.query(
-    `SELECT id, user_id, status, total_amount_minor, currency, expires_at
-     FROM bookings WHERE id=$1`,
-    [bookingId],
-  );
-  if (!bookingResult.rowCount) throw notFound("Booking not found");
-  const booking = bookingResult.rows[0]!;
-  if (booking.user_id !== userId)
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: {
+      id: true,
+      userId: true,
+      status: true,
+      totalAmountMinor: true,
+      currency: true,
+      expiresAt: true,
+    },
+  });
+  if (!booking) throw notFound("Booking not found");
+  if (booking.userId !== userId)
     throw forbidden("You cannot pay for this booking");
   if (
     booking.status !== "PENDING_PAYMENT" ||
-    new Date(booking.expires_at).getTime() <= Date.now()
+    booking.expiresAt.getTime() <= Date.now()
   ) {
     throw conflict("This reservation is no longer payable");
   }
 
-  const existing = await pool.query(
-    "SELECT * FROM payments WHERE booking_id=$1",
-    [bookingId],
-  );
-  if (existing.rowCount) {
-    const payment = existing.rows[0]!;
-    if (payment.status !== "INITIATED")
+  const existing = await prisma.payment.findUnique({
+    where: { bookingId },
+  });
+  if (existing) {
+    if (existing.status !== "INITIATED")
       throw conflict("This payment attempt is no longer active");
-    if (payment.provider_payment_id && payment.client_secret)
+    if (existing.providerPaymentId && existing.clientSecret)
       return {
-        paymentId: payment.id,
-        provider: payment.provider,
-        providerPaymentId: payment.provider_payment_id,
-        clientSecret: payment.client_secret,
-        status: payment.status,
+        paymentId: existing.id,
+        provider: existing.provider,
+        providerPaymentId: existing.providerPaymentId,
+        clientSecret: existing.clientSecret,
+        status: existing.status,
       };
   }
 
-  const amountMinor = Number(booking.total_amount_minor);
+  const amountMinor = Number(booking.totalAmountMinor);
   if (!Number.isSafeInteger(amountMinor))
     throw conflict("Booking amount exceeds supported payment range");
   const intent = await paymentProvider.createPaymentIntent({
@@ -50,37 +53,71 @@ export async function createPaymentIntent(bookingId: string, userId: string) {
     amountMinor,
     currency: booking.currency,
   });
-  const saved = await pool.query(
-    `INSERT INTO payments (booking_id, provider, provider_payment_id, amount_minor, currency, status, client_secret)
-     VALUES ($1,$2,$3,$4,$5,'INITIATED',$6)
-     ON CONFLICT (booking_id) DO UPDATE SET
-       provider_payment_id=EXCLUDED.provider_payment_id,
-       client_secret=EXCLUDED.client_secret,
-       updated_at=NOW()
-     WHERE payments.status='INITIATED'
-     RETURNING id, provider, provider_payment_id, client_secret, status`,
-    [
-      bookingId,
-      paymentProvider.name,
-      intent.providerPaymentId,
-      amountMinor,
-      booking.currency,
-      intent.clientSecret,
-    ],
-  );
-  if (saved.rowCount)
-    return {
-      paymentId: saved.rows[0]!.id,
-      provider: saved.rows[0]!.provider,
-      providerPaymentId: saved.rows[0]!.provider_payment_id,
-      clientSecret: saved.rows[0]!.client_secret,
-      status: saved.rows[0]!.status,
-    };
-  const concurrent = await pool.query(
-    "SELECT id, provider, provider_payment_id, client_secret, status FROM payments WHERE booking_id=$1",
-    [bookingId],
-  );
-  return concurrent.rows[0];
+
+  const saved = await prisma.$transaction(
+    async (tx: Prisma.TransactionClient) => {
+    const updated = await tx.payment.updateMany({
+      where: { bookingId, status: "INITIATED" },
+      data: {
+        providerPaymentId: intent.providerPaymentId,
+        clientSecret: intent.clientSecret,
+      },
+    });
+    if (updated.count > 0) {
+      return tx.payment.findUniqueOrThrow({
+        where: { bookingId },
+        select: {
+          id: true,
+          provider: true,
+          providerPaymentId: true,
+          clientSecret: true,
+          status: true,
+        },
+      });
+    }
+    try {
+      return await tx.payment.create({
+        data: {
+          bookingId,
+          provider: paymentProvider.name,
+          providerPaymentId: intent.providerPaymentId,
+          amountMinor: booking.totalAmountMinor,
+          currency: booking.currency,
+          status: "INITIATED",
+          clientSecret: intent.clientSecret,
+        },
+        select: {
+          id: true,
+          provider: true,
+          providerPaymentId: true,
+          clientSecret: true,
+          status: true,
+        },
+      });
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code === "P2002") {
+        return tx.payment.findUniqueOrThrow({
+          where: { bookingId },
+          select: {
+            id: true,
+            provider: true,
+            providerPaymentId: true,
+            clientSecret: true,
+            status: true,
+          },
+        });
+      }
+      throw error;
+    }
+  });
+
+  return {
+    paymentId: saved.id,
+    provider: saved.provider,
+    providerPaymentId: saved.providerPaymentId,
+    clientSecret: saved.clientSecret,
+    status: saved.status,
+  };
 }
 
 export async function ensureMockPaymentOwner(
@@ -91,14 +128,22 @@ export async function ensureMockPaymentOwner(
     throw conflict(
       "Mock payment completion is disabled when Stripe is configured",
     );
-  const result = await pool.query(
-    `SELECT p.provider_payment_id, b.id AS booking_id
-     FROM payments p JOIN bookings b ON b.id=p.booking_id
-     WHERE p.provider_payment_id=$1 AND b.user_id=$2`,
-    [paymentIntentId, userId],
-  );
-  if (!result.rowCount) throw notFound("Payment intent not found");
-  return result.rows[0] as { provider_payment_id: string; booking_id: string };
+  const payment = await prisma.payment.findFirst({
+    where: {
+      providerPaymentId: paymentIntentId,
+      booking: { userId },
+    },
+    select: {
+      providerPaymentId: true,
+      bookingId: true,
+    },
+  });
+  if (!payment || !payment.providerPaymentId)
+    throw notFound("Payment intent not found");
+  return {
+    provider_payment_id: payment.providerPaymentId,
+    booking_id: payment.bookingId,
+  };
 }
 
 export async function processPaymentEvent(input: {
@@ -107,13 +152,19 @@ export async function processPaymentEvent(input: {
   eventType: string;
   providerPaymentId: string;
 }) {
-  const result = await withTransaction(async (client) => {
-    const recorded = await client.query(
-      `INSERT INTO webhook_events (provider, provider_event_id, event_type)
-       VALUES ($1,$2,$3) ON CONFLICT (provider, provider_event_id) DO NOTHING RETURNING id`,
-      [input.provider, input.eventId, input.eventType],
-    );
-    if (!recorded.rowCount)
+  const result = await prisma.$transaction(
+    async (tx: Prisma.TransactionClient) => {
+    const recorded = await tx.webhookEvent.createMany({
+      data: [
+        {
+          provider: input.provider,
+          providerEventId: input.eventId,
+          eventType: input.eventType,
+        },
+      ],
+      skipDuplicates: true,
+    });
+    if (!recorded.count)
       return {
         duplicate: true,
         updates: [] as Array<{
@@ -136,106 +187,149 @@ export async function processPaymentEvent(input: {
       return { duplicate: false, ignored: true, updates: [], refund: null };
     }
 
-    const paymentResult = await client.query(
-      "SELECT * FROM payments WHERE provider=$1 AND provider_payment_id=$2 FOR UPDATE",
-      [input.provider, input.providerPaymentId],
-    );
-    if (!paymentResult.rowCount)
+    const paymentRows = await tx.$queryRaw<
+      Array<{
+        id: string;
+        booking_id: string;
+        provider_payment_id: string;
+      }>
+    >`
+      SELECT id, booking_id, provider_payment_id
+      FROM payments
+      WHERE provider = ${input.provider}
+        AND provider_payment_id = ${input.providerPaymentId}
+      FOR UPDATE
+    `;
+    if (!paymentRows.length)
       throw notFound("Payment record was not found for this provider event");
-    const payment = paymentResult.rows[0]!;
-    const bookingResult = await client.query(
-      "SELECT * FROM bookings WHERE id=$1 FOR UPDATE",
-      [payment.booking_id],
-    );
-    const booking = bookingResult.rows[0]!;
+    const payment = paymentRows[0]!;
+
+    const bookingRows = await tx.$queryRaw<
+      Array<{
+        id: string;
+        user_id: string;
+        status: string;
+        expires_at: Date;
+      }>
+    >`
+      SELECT id, user_id, status, expires_at
+      FROM bookings
+      WHERE id = ${payment.booking_id}::uuid
+      FOR UPDATE
+    `;
+    const booking = bookingRows[0]!;
     const updates: Array<{ eventId: string; seatId: string; status: string }> =
       [];
 
     if (input.eventType === "payment_intent.payment_failed") {
       if (booking.status === "PENDING_PAYMENT") {
-        const released = await client.query(
-          `UPDATE event_seats SET status='AVAILABLE', held_by=NULL, booking_id=NULL, hold_expires_at=NULL, updated_at=NOW()
-           WHERE booking_id=$1 AND status='HELD' RETURNING id, event_id`,
-          [booking.id],
-        );
+        const heldSeats = await tx.eventSeat.findMany({
+          where: { bookingId: booking.id, status: "HELD" },
+          select: { id: true, eventId: true },
+        });
+        await tx.eventSeat.updateMany({
+          where: { bookingId: booking.id, status: "HELD" },
+          data: {
+            status: "AVAILABLE",
+            heldBy: null,
+            bookingId: null,
+            holdExpiresAt: null,
+          },
+        });
         updates.push(
-          ...released.rows.map((row) => ({
-            eventId: row.event_id,
+          ...heldSeats.map((row: { id: string; eventId: string }) => ({
+            eventId: row.eventId,
             seatId: row.id,
             status: "AVAILABLE",
           })),
         );
-        await client.query(
-          "UPDATE bookings SET status='PAYMENT_FAILED', updated_at=NOW() WHERE id=$1",
-          [booking.id],
-        );
+        await tx.booking.update({
+          where: { id: booking.id },
+          data: { status: "PAYMENT_FAILED" },
+        });
       }
-      await client.query(
-        "UPDATE payments SET status='FAILED', updated_at=NOW() WHERE id=$1 AND status='INITIATED'",
-        [payment.id],
-      );
+      await tx.payment.updateMany({
+        where: { id: payment.id, status: "INITIATED" },
+        data: { status: "FAILED" },
+      });
       return { duplicate: false, updates, refund: null };
     }
 
     if (booking.status === "CONFIRMED") {
-      await client.query(
-        "UPDATE payments SET status='SUCCEEDED', updated_at=NOW() WHERE id=$1",
-        [payment.id],
-      );
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: { status: "SUCCEEDED" },
+      });
       return { duplicate: false, updates, refund: null };
     }
 
-    const heldSeats = await client.query(
-      `SELECT es.id, es.event_id FROM event_seats es
-       JOIN booking_items bi ON bi.event_seat_id=es.id
-       WHERE bi.booking_id=$1 AND es.booking_id=$1 AND es.status='HELD' AND es.held_by=$2
-       FOR UPDATE OF es`,
-      [booking.id, booking.user_id],
-    );
-    const itemCount = await client.query(
-      "SELECT COUNT(*)::int AS count FROM booking_items WHERE booking_id=$1",
-      [booking.id],
-    );
+    const heldSeats = await tx.$queryRaw<
+      Array<{ id: string; event_id: string }>
+    >`
+      SELECT es.id, es.event_id
+      FROM event_seats es
+      JOIN booking_items bi ON bi.event_seat_id = es.id
+      WHERE bi.booking_id = ${booking.id}::uuid
+        AND es.booking_id = ${booking.id}::uuid
+        AND es.status = 'HELD'
+        AND es.held_by = ${booking.user_id}::uuid
+      FOR UPDATE OF es
+    `;
+    const itemCount = await tx.bookingItem.count({
+      where: { bookingId: booking.id },
+    });
     const reservationStillValid =
       booking.status === "PENDING_PAYMENT" &&
       new Date(booking.expires_at).getTime() > Date.now() &&
-      heldSeats.rowCount === itemCount.rows[0]!.count;
+      heldSeats.length === itemCount;
 
     if (reservationStillValid) {
-      await client.query(
-        `UPDATE event_seats SET status='BOOKED', held_by=NULL, hold_expires_at=NULL, updated_at=NOW()
-         WHERE booking_id=$1 AND status='HELD'`,
-        [booking.id],
-      );
-      await client.query(
-        "UPDATE bookings SET status='CONFIRMED', confirmed_at=NOW(), updated_at=NOW() WHERE id=$1",
-        [booking.id],
-      );
-      await client.query(
-        "UPDATE payments SET status='SUCCEEDED', updated_at=NOW() WHERE id=$1",
-        [payment.id],
-      );
-      const seats = await client.query(
-        `SELECT es.id, es.event_id FROM event_seats es JOIN booking_items bi ON bi.event_seat_id=es.id WHERE bi.booking_id=$1`,
-        [booking.id],
-      );
-      updates.push(
-        ...seats.rows.map((row) => ({
-          eventId: row.event_id,
-          seatId: row.id,
+      await tx.eventSeat.updateMany({
+        where: { bookingId: booking.id, status: "HELD" },
+        data: {
           status: "BOOKED",
-        })),
+          heldBy: null,
+          holdExpiresAt: null,
+        },
+      });
+      await tx.booking.update({
+        where: { id: booking.id },
+        data: {
+          status: "CONFIRMED",
+          confirmedAt: new Date(),
+        },
+      });
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: { status: "SUCCEEDED" },
+      });
+
+      const items = await tx.bookingItem.findMany({
+        where: { bookingId: booking.id },
+        select: {
+          id: true,
+          eventSeat: { select: { id: true, eventId: true } },
+        },
+      });
+      updates.push(
+        ...items.map(
+          (item: { id: string; eventSeat: { id: string; eventId: string } }) => ({
+            eventId: item.eventSeat.eventId,
+            seatId: item.eventSeat.id,
+            status: "BOOKED",
+          }),
+        ),
       );
-      const items = await client.query(
-        "SELECT id FROM booking_items WHERE booking_id=$1",
-        [booking.id],
-      );
-      for (const item of items.rows) {
-        await client.query(
-          "INSERT INTO issued_tickets (booking_item_id, ticket_code) VALUES ($1,$2) ON CONFLICT (booking_item_id) DO NOTHING",
-          [item.id, newTicketCode()],
-        );
-      }
+      await tx.issuedTicket.createMany({
+        data: items.map(
+          (item: { id: string; eventSeat: { id: string; eventId: string } }) => ({
+            bookingItemId: item.id,
+            ticketCode: newTicketCode(),
+          }),
+        ),
+        skipDuplicates: true,
+      });
+
       return {
         duplicate: false,
         updates,
@@ -246,14 +340,14 @@ export async function processPaymentEvent(input: {
     }
 
     // Payment succeeded after the hold expired or was lost. Never steal a seat from a newer reservation.
-    await client.query(
-      "UPDATE bookings SET status='REFUND_PENDING', updated_at=NOW() WHERE id=$1",
-      [booking.id],
-    );
-    await client.query(
-      "UPDATE payments SET status='REFUND_PENDING', updated_at=NOW() WHERE id=$1",
-      [payment.id],
-    );
+    await tx.booking.update({
+      where: { id: booking.id },
+      data: { status: "REFUND_PENDING" },
+    });
+    await tx.payment.update({
+      where: { id: payment.id },
+      data: { status: "REFUND_PENDING" },
+    });
     return {
       duplicate: false,
       updates,
@@ -270,7 +364,11 @@ export async function processPaymentEvent(input: {
     publishSeatUpdates(update.eventId, [
       { seatId: update.seatId, status: update.status },
     ]);
-  if ("confirmedUserId" in result && result.confirmedUserId && result.bookingId) {
+  if (
+    "confirmedUserId" in result &&
+    result.confirmedUserId &&
+    result.bookingId
+  ) {
     publishUserEvent(result.confirmedUserId, "booking:confirmed", {
       bookingId: result.bookingId,
     });
@@ -295,49 +393,44 @@ function escapeHtml(value: string): string {
 
 async function enqueueBookingConfirmationEmail(bookingId: string): Promise<void> {
   try {
-    const res = await pool.query<{
-      user_email: string;
-      user_name: string;
-      event_name: string;
-      starts_at: Date;
-      total_amount_minor: number;
-      currency: string;
-      ticket_codes: string[];
-    }>(
-      `SELECT u.email AS user_email, u.name AS user_name,
-              e.name AS event_name, e.starts_at,
-              b.total_amount_minor, b.currency,
-              COALESCE(array_agg(it.ticket_code) FILTER (WHERE it.ticket_code IS NOT NULL), '{}') AS ticket_codes
-       FROM bookings b
-       JOIN users u ON u.id = b.user_id
-       JOIN events e ON e.id = b.event_id
-       LEFT JOIN booking_items bi ON bi.booking_id = b.id
-       LEFT JOIN issued_tickets it ON it.booking_item_id = bi.id
-       WHERE b.id = $1
-       GROUP BY b.id, u.email, u.name, e.name, e.starts_at`,
-      [bookingId],
-    );
+    const booking = await prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        user: { select: { email: true, name: true } },
+        event: { select: { name: true, startsAt: true } },
+        items: {
+          include: {
+            issuedTicket: { select: { ticketCode: true } },
+          },
+        },
+      },
+    });
+    if (!booking) return;
 
-    const row = res.rows[0];
-    if (!row) return;
+    const ticketCodes = booking.items
+      .map(
+        (item: { issuedTicket: { ticketCode: string } | null }) =>
+          item.issuedTicket?.ticketCode,
+      )
+      .filter((code: string | undefined): code is string => Boolean(code));
 
-    const amountFormatted = `${(row.total_amount_minor / 100).toFixed(2)} ${row.currency}`;
-    const startsAtIso = new Date(row.starts_at).toISOString();
-    const tickets = row.ticket_codes.length > 0 ? row.ticket_codes.join(", ") : "Pending";
+    const amountFormatted = `${(Number(booking.totalAmountMinor) / 100).toFixed(2)} ${booking.currency}`;
+    const startsAtIso = booking.event.startsAt.toISOString();
+    const tickets = ticketCodes.length > 0 ? ticketCodes.join(", ") : "Pending";
 
     await MailService.getInstance().enqueue({
       idempotencyKey: `booking-confirmation:${bookingId}`,
       category: "BOOKING_CONFIRMATION",
-      to: row.user_email,
-      subject: `Booking Confirmed: ${row.event_name}`,
-      html: `<p>Hi ${escapeHtml(row.user_name)},</p>
-<p>Your booking <strong>${escapeHtml(bookingId)}</strong> for <strong>${escapeHtml(row.event_name)}</strong> is confirmed.</p>
+      to: booking.user.email,
+      subject: `Booking Confirmed: ${booking.event.name}`,
+      html: `<p>Hi ${escapeHtml(booking.user.name)},</p>
+<p>Your booking <strong>${escapeHtml(bookingId)}</strong> for <strong>${escapeHtml(booking.event.name)}</strong> is confirmed.</p>
 <ul>
   <li><strong>Event Date:</strong> ${escapeHtml(startsAtIso)}</li>
   <li><strong>Total Paid:</strong> ${escapeHtml(amountFormatted)}</li>
   <li><strong>Tickets:</strong> ${escapeHtml(tickets)}</li>
 </ul>`,
-      text: `Hi ${row.user_name},\n\nYour booking ${bookingId} for ${row.event_name} is confirmed.\nEvent Date: ${startsAtIso}\nTotal Paid: ${amountFormatted}\nTickets: ${tickets}\n`,
+      text: `Hi ${booking.user.name},\n\nYour booking ${bookingId} for ${booking.event.name} is confirmed.\nEvent Date: ${startsAtIso}\nTotal Paid: ${amountFormatted}\nTickets: ${tickets}\n`,
     });
   } catch (error) {
     logger.error(
@@ -357,16 +450,16 @@ async function attemptRefund(refund: {
       refund.providerPaymentId,
       `seatflow-refund-${refund.paymentId}`,
     );
-    await withTransaction(async (client) => {
-      await client.query(
-        "UPDATE payments SET status='REFUNDED', provider_refund_id=$2, updated_at=NOW() WHERE id=$1",
-        [refund.paymentId, refundId],
-      );
-      await client.query(
-        "UPDATE bookings SET status='REFUNDED', updated_at=NOW() WHERE id=$1 AND status='REFUND_PENDING'",
-        [refund.bookingId],
-      );
-    });
+    await prisma.$transaction([
+      prisma.payment.update({
+        where: { id: refund.paymentId },
+        data: { status: "REFUNDED", providerRefundId: refundId },
+      }),
+      prisma.booking.updateMany({
+        where: { id: refund.bookingId, status: "REFUND_PENDING" },
+        data: { status: "REFUNDED" },
+      }),
+    ]);
     logger.info(
       { bookingId: refund.bookingId, refundId },
       "Late payment refunded",

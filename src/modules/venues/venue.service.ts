@@ -1,35 +1,75 @@
-import { pool } from "../../db/pool.js";
-import { withTransaction } from "../../db/transaction.js";
+import type { Prisma } from "@prisma/client";
+import { prisma } from "../../db/prisma.js";
 import { notFound } from "../../shared/errors.js";
 import { newId } from "../../shared/ids.js";
 import type {
   CreateVenueDto,
   CreateVenueResponseDto,
   VenueDetailDto,
-  VenueSeatDto,
   VenueSummaryDto,
 } from "./venue.dto.js";
 
 export async function listVenues(): Promise<VenueSummaryDto[]> {
-  const result = await pool.query<VenueSummaryDto>(
-    `SELECT v.id, v.name, v.address, v.city, v.country, COUNT(vs.id)::int AS seat_count
-     FROM venues v LEFT JOIN venue_seats vs ON vs.venue_id = v.id
-     GROUP BY v.id ORDER BY v.created_at DESC LIMIT 100`,
-  );
-  return result.rows;
+  const venues = await prisma.venue.findMany({
+    select: {
+      id: true,
+      name: true,
+      address: true,
+      city: true,
+      country: true,
+      _count: { select: { venueSeats: true } },
+    },
+    orderBy: { createdAt: "desc" },
+    take: 100,
+  });
+  return venues.map((venue) => ({
+    id: venue.id,
+    name: venue.name,
+    address: venue.address,
+    city: venue.city,
+    country: venue.country,
+    seat_count: venue._count.venueSeats,
+  }));
 }
 
 export async function getVenue(venueId: string): Promise<VenueDetailDto> {
-  const venue = await pool.query<Omit<VenueDetailDto, "seats">>(
-    "SELECT * FROM venues WHERE id = $1",
-    [venueId],
-  );
-  if (!venue.rowCount) throw notFound("Venue not found");
-  const seats = await pool.query<VenueSeatDto>(
-    "SELECT id, section, row_label, seat_number, seat_type FROM venue_seats WHERE venue_id = $1 ORDER BY section, row_label, seat_number",
-    [venueId],
-  );
-  return { ...venue.rows[0]!, seats: seats.rows };
+  const venue = await prisma.venue.findUnique({
+    where: { id: venueId },
+    include: {
+      venueSeats: {
+        select: {
+          id: true,
+          section: true,
+          rowLabel: true,
+          seatNumber: true,
+          seatType: true,
+        },
+        orderBy: [
+          { section: "asc" },
+          { rowLabel: "asc" },
+          { seatNumber: "asc" },
+        ],
+      },
+    },
+  });
+  if (!venue) throw notFound("Venue not found");
+  return {
+    id: venue.id,
+    name: venue.name,
+    address: venue.address,
+    city: venue.city,
+    country: venue.country,
+    created_by: venue.createdBy,
+    created_at: venue.createdAt,
+    updated_at: venue.createdAt,
+    seats: venue.venueSeats.map((seat) => ({
+      id: seat.id,
+      section: seat.section,
+      row_label: seat.rowLabel,
+      seat_number: seat.seatNumber,
+      seat_type: seat.seatType,
+    })),
+  };
 }
 
 export async function createVenue(
@@ -38,27 +78,26 @@ export async function createVenue(
 ): Promise<CreateVenueResponseDto> {
   const { name, address, city, country, seats } = input;
   const venueId = newId();
-  await withTransaction(async (client) => {
-    await client.query(
-      "INSERT INTO venues (id, name, address, city, country, created_by) VALUES ($1, $2, $3, $4, $5, $6)",
-      [venueId, name, address, city, country, createdBy],
-    );
-    await client.query(
-      `INSERT INTO venue_seats (venue_id, section, row_label, seat_number, seat_type)
-       SELECT $1, x.section, x.row_label, x.seat_number, x.seat_type
-       FROM jsonb_to_recordset($2::jsonb) AS x(section text, row_label text, seat_number text, seat_type text)`,
-      [
+  await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+    await tx.venue.create({
+      data: {
+        id: venueId,
+        name,
+        address,
+        city,
+        country,
+        createdBy,
+      },
+    });
+    await tx.venueSeat.createMany({
+      data: seats.map((seat) => ({
         venueId,
-        JSON.stringify(
-          seats.map((s) => ({
-            section: s.section,
-            row_label: s.rowLabel,
-            seat_number: s.seatNumber,
-            seat_type: s.seatType,
-          })),
-        ),
-      ],
-    );
+        section: seat.section,
+        rowLabel: seat.rowLabel,
+        seatNumber: seat.seatNumber,
+        seatType: seat.seatType,
+      })),
+    });
   });
   return { id: venueId, name, seatCount: seats.length };
 }

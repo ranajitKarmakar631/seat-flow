@@ -1,7 +1,6 @@
-import type { PoolClient } from "pg";
+import type { Prisma } from "@prisma/client";
 import { env } from "../../config/env.js";
-import { pool } from "../../db/pool.js";
-import { withTransaction } from "../../db/transaction.js";
+import { prisma } from "../../db/prisma.js";
 import {
   badRequest,
   conflict,
@@ -12,14 +11,38 @@ import { newId } from "../../shared/ids.js";
 import { publishSeatUpdates } from "../../realtime/socket.js";
 import { sumMinorUnits } from "../../shared/money.js";
 
-interface LockedSeat {
+interface RefreshedSeat {
   id: string;
-  price_minor: string;
-  status: "AVAILABLE" | "HELD" | "BOOKED";
-  section: string;
-  row_label: string;
-  seat_number: string;
-  seat_type: string;
+  status: string;
+  priceMinor: bigint;
+  venueSeat: {
+    section: string;
+    rowLabel: string;
+    seatNumber: string;
+    seatType: string;
+  };
+}
+
+function serializeBookingRecord(booking: {
+  id: string;
+  userId: string;
+  eventId: string;
+  status: string;
+  totalAmountMinor: bigint;
+  currency: string;
+  expiresAt: Date;
+  createdAt: Date;
+}) {
+  return {
+    id: booking.id,
+    user_id: booking.userId,
+    event_id: booking.eventId,
+    status: booking.status,
+    total_amount_minor: booking.totalAmountMinor.toString(),
+    currency: booking.currency,
+    expires_at: booking.expiresAt,
+    created_at: booking.createdAt,
+  };
 }
 
 export async function createSeatHold(
@@ -33,94 +56,135 @@ export async function createSeatHold(
   if (new Set(seatIds).size !== seatIds.length)
     throw conflict("Duplicate seat IDs are not allowed");
 
-  const outcome = await withTransaction(async (client) => {
-    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
-      `${userId}:${idempotencyKey}`,
-    ]);
-    const previous = await client.query(
-      "SELECT * FROM bookings WHERE user_id=$1 AND idempotency_key=$2",
-      [userId, idempotencyKey],
-    );
-    if (previous.rowCount)
-      return { booking: previous.rows[0], created: false as const };
+  const outcome = await prisma.$transaction(
+    async (tx: Prisma.TransactionClient) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${userId}:${idempotencyKey}`}))`;
 
-    const event = await client.query(
-      "SELECT id, currency FROM events WHERE id=$1 AND status='PUBLISHED' AND starts_at > NOW()",
-      [eventId],
-    );
-    if (!event.rowCount) throw notFound("Published upcoming event not found");
+    const previous = await tx.booking.findUnique({
+      where: {
+        userId_idempotencyKey: { userId, idempotencyKey },
+      },
+    });
+    if (previous) {
+      return {
+        booking: serializeBookingRecord(previous),
+        created: false as const,
+      };
+    }
 
-    const locked = await client.query<LockedSeat>(
-      `SELECT es.id, es.price_minor, es.status, vs.section, vs.row_label, vs.seat_number, vs.seat_type
-       FROM event_seats es JOIN venue_seats vs ON vs.id=es.venue_seat_id
-       WHERE es.event_id=$1 AND es.id = ANY($2::uuid[])
-       ORDER BY es.id FOR UPDATE OF es`,
-      [eventId, seatIds],
-    );
-    if (locked.rowCount !== seatIds.length)
+    const event = await tx.event.findFirst({
+      where: {
+        id: eventId,
+        status: "PUBLISHED",
+        startsAt: { gt: new Date() },
+      },
+      select: { id: true, currency: true },
+    });
+    if (!event) throw notFound("Published upcoming event not found");
+
+    // Lock the requested event_seats rows in deterministic order to prevent concurrent double-booking.
+    const locked = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT es.id
+      FROM event_seats es
+      WHERE es.event_id = ${eventId}::uuid
+        AND es.id = ANY(${seatIds}::uuid[])
+      ORDER BY es.id
+      FOR UPDATE OF es
+    `;
+    if (locked.length !== seatIds.length)
       throw notFound("One or more seats do not belong to this event");
 
-    await client.query(
-      `UPDATE event_seats SET status='AVAILABLE', held_by=NULL, booking_id=NULL, hold_expires_at=NULL, updated_at=NOW()
-       WHERE id=ANY($1::uuid[]) AND status='HELD' AND hold_expires_at <= NOW()`,
-      [seatIds],
-    );
-    const refreshed = await client.query<LockedSeat>(
-      `SELECT es.id, es.price_minor, es.status, vs.section, vs.row_label, vs.seat_number, vs.seat_type
-       FROM event_seats es JOIN venue_seats vs ON vs.id=es.venue_seat_id
-       WHERE es.event_id=$1 AND es.id=ANY($2::uuid[]) ORDER BY es.id`,
-      [eventId, seatIds],
-    );
-    const unavailable = refreshed.rows.filter(
-      (seat) => seat.status !== "AVAILABLE",
+    const now = new Date();
+    await tx.eventSeat.updateMany({
+      where: {
+        id: { in: seatIds },
+        status: "HELD",
+        holdExpiresAt: { lte: now },
+      },
+      data: {
+        status: "AVAILABLE",
+        heldBy: null,
+        bookingId: null,
+        holdExpiresAt: null,
+      },
+    });
+
+    const refreshed = await tx.eventSeat.findMany({
+      where: {
+        eventId,
+        id: { in: seatIds },
+      },
+      include: {
+        venueSeat: {
+          select: {
+            section: true,
+            rowLabel: true,
+            seatNumber: true,
+            seatType: true,
+          },
+        },
+      },
+      orderBy: { id: "asc" },
+    });
+
+    const unavailable = refreshed.filter(
+      (seat: RefreshedSeat) => seat.status !== "AVAILABLE",
     );
     if (unavailable.length)
       throw conflict("One or more selected seats are no longer available", {
-        unavailableSeatIds: unavailable.map((s) => s.id),
+        unavailableSeatIds: unavailable.map((s: RefreshedSeat) => s.id),
       });
 
-    const total = sumMinorUnits(refreshed.rows.map((seat) => seat.price_minor));
+    const total = sumMinorUnits(
+      refreshed.map((seat: RefreshedSeat) => seat.priceMinor),
+    );
     if (total > BigInt(Number.MAX_SAFE_INTEGER))
       throw conflict("Booking total exceeds supported amount range");
+
     const bookingId = newId();
-    const created = await client.query(
-      `INSERT INTO bookings (id, user_id, event_id, status, total_amount_minor, currency, idempotency_key, expires_at)
-       VALUES ($1,$2,$3,'PENDING_PAYMENT',$4,$5,$6,NOW() + ($7 * INTERVAL '1 second'))
-       RETURNING id, user_id, event_id, status, total_amount_minor, currency, expires_at, created_at`,
-      [
-        bookingId,
+    const expiresAt = new Date(Date.now() + env.HOLD_DURATION_SECONDS * 1000);
+
+    const created = await tx.booking.create({
+      data: {
+        id: bookingId,
         userId,
         eventId,
-        total.toString(),
-        event.rows[0].currency,
+        status: "PENDING_PAYMENT",
+        totalAmountMinor: total,
+        currency: event.currency,
         idempotencyKey,
-        env.HOLD_DURATION_SECONDS,
-      ],
-    );
-    await client.query(
-      `UPDATE event_seats SET status='HELD', held_by=$1, booking_id=$2,
-         hold_expires_at=NOW() + ($3 * INTERVAL '1 second'), updated_at=NOW()
-       WHERE id=ANY($4::uuid[])`,
-      [userId, bookingId, env.HOLD_DURATION_SECONDS, seatIds],
-    );
-    for (const seat of refreshed.rows) {
-      await client.query(
-        `INSERT INTO booking_items (booking_id, event_seat_id, price_minor, seat_snapshot)
-         VALUES ($1,$2,$3,$4::jsonb)`,
-        [
-          bookingId,
-          seat.id,
-          seat.price_minor,
-          JSON.stringify({
-            section: seat.section,
-            row: seat.row_label,
-            seatNumber: seat.seat_number,
-            seatType: seat.seat_type,
-          }),
-        ],
-      );
-    }
-    return { booking: created.rows[0], created: true as const };
+        expiresAt,
+      },
+    });
+
+    await tx.eventSeat.updateMany({
+      where: { id: { in: seatIds } },
+      data: {
+        status: "HELD",
+        heldBy: userId,
+        bookingId,
+        holdExpiresAt: expiresAt,
+      },
+    });
+
+    await tx.bookingItem.createMany({
+      data: refreshed.map((seat: RefreshedSeat) => ({
+        bookingId,
+        eventSeatId: seat.id,
+        priceMinor: seat.priceMinor,
+        seatSnapshot: {
+          section: seat.venueSeat.section,
+          row: seat.venueSeat.rowLabel,
+          seatNumber: seat.venueSeat.seatNumber,
+          seatType: seat.venueSeat.seatType,
+        },
+      })),
+    });
+
+    return {
+      booking: serializeBookingRecord(created),
+      created: true as const,
+    };
   });
 
   if (outcome.created) {
@@ -137,24 +201,52 @@ export async function getBooking(
   requesterId: string,
   isAdmin = false,
 ) {
-  const result = await pool.query(
-    `SELECT b.id, b.user_id, b.event_id, b.status, b.total_amount_minor, b.currency, b.expires_at,
-            b.confirmed_at, b.created_at, e.name AS event_name, e.starts_at,
-            COALESCE(json_agg(json_build_object(
-              'bookingItemId', bi.id, 'seatId', es.id, 'priceMinor', bi.price_minor,
-              'seat', bi.seat_snapshot, 'ticketCode', it.ticket_code
-            )) FILTER (WHERE bi.id IS NOT NULL), '[]'::json) AS items
-     FROM bookings b JOIN events e ON e.id=b.event_id
-     LEFT JOIN booking_items bi ON bi.booking_id=b.id
-     LEFT JOIN event_seats es ON es.id=bi.event_seat_id
-     LEFT JOIN issued_tickets it ON it.booking_item_id=bi.id
-     WHERE b.id=$1 GROUP BY b.id, e.id`,
-    [bookingId],
-  );
-  if (!result.rowCount) throw notFound("Booking not found");
-  if (!isAdmin && result.rows[0].user_id !== requesterId)
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    include: {
+      event: {
+        select: { name: true, startsAt: true },
+      },
+      items: {
+        include: {
+          eventSeat: { select: { id: true } },
+          issuedTicket: { select: { ticketCode: true } },
+        },
+      },
+    },
+  });
+  if (!booking) throw notFound("Booking not found");
+  if (!isAdmin && booking.userId !== requesterId)
     throw forbidden("You cannot access this booking");
-  return result.rows[0];
+
+  return {
+    id: booking.id,
+    user_id: booking.userId,
+    event_id: booking.eventId,
+    status: booking.status,
+    total_amount_minor: booking.totalAmountMinor.toString(),
+    currency: booking.currency,
+    expires_at: booking.expiresAt,
+    confirmed_at: booking.confirmedAt,
+    created_at: booking.createdAt,
+    event_name: booking.event.name,
+    starts_at: booking.event.startsAt,
+    items: booking.items.map(
+      (item: {
+        id: string;
+        priceMinor: bigint;
+        seatSnapshot: unknown;
+        eventSeat: { id: string };
+        issuedTicket: { ticketCode: string } | null;
+      }) => ({
+        bookingItemId: item.id,
+        seatId: item.eventSeat.id,
+        priceMinor: item.priceMinor.toString(),
+        seat: item.seatSnapshot,
+        ticketCode: item.issuedTicket?.ticketCode ?? null,
+      }),
+    ),
+  };
 }
 
 export async function listMyBookings(
@@ -162,25 +254,52 @@ export async function listMyBookings(
   page: number,
   limit: number,
 ) {
-  const offset = (page - 1) * limit;
-  const result = await pool.query(
-    `SELECT b.id, b.event_id, b.status, b.total_amount_minor, b.currency, b.expires_at, b.created_at,
-            e.name AS event_name, e.starts_at,
-            COUNT(bi.id)::int AS seat_count
-     FROM bookings b JOIN events e ON e.id=b.event_id
-     LEFT JOIN booking_items bi ON bi.booking_id=b.id
-     WHERE b.user_id=$1 GROUP BY b.id,e.id ORDER BY b.created_at DESC LIMIT $2 OFFSET $3`,
-    [userId, limit, offset],
+  const skip = (page - 1) * limit;
+  const bookings = await prisma.booking.findMany({
+    where: { userId },
+    include: {
+      event: { select: { name: true, startsAt: true } },
+      _count: { select: { items: true } },
+    },
+    orderBy: { createdAt: "desc" },
+    take: limit,
+    skip,
+  });
+
+  return bookings.map(
+    (booking: {
+      id: string;
+      eventId: string;
+      status: string;
+      totalAmountMinor: bigint;
+      currency: string;
+      expiresAt: Date;
+      createdAt: Date;
+      event: { name: string; startsAt: Date };
+      _count: { items: number };
+    }) => ({
+      id: booking.id,
+      event_id: booking.eventId,
+      status: booking.status,
+      total_amount_minor: booking.totalAmountMinor.toString(),
+      currency: booking.currency,
+      expires_at: booking.expiresAt,
+      created_at: booking.createdAt,
+      event_name: booking.event.name,
+      starts_at: booking.event.startsAt,
+      seat_count: booking._count.items,
+    }),
   );
-  return result.rows;
 }
 
-// Keep the client argument explicit in future booking workflows that need to share a larger transaction.
-export async function lockBooking(client: PoolClient, bookingId: string) {
-  const result = await client.query(
-    "SELECT * FROM bookings WHERE id=$1 FOR UPDATE",
-    [bookingId],
-  );
-  if (!result.rowCount) throw notFound("Booking not found");
-  return result.rows[0];
+// Keep the transaction client argument explicit in future booking workflows that need to share a larger transaction.
+export async function lockBooking(
+  tx: Prisma.TransactionClient,
+  bookingId: string,
+) {
+  const rows = await tx.$queryRaw<Array<Record<string, unknown>>>`
+    SELECT * FROM bookings WHERE id = ${bookingId}::uuid FOR UPDATE
+  `;
+  if (!rows.length) throw notFound("Booking not found");
+  return rows[0]!;
 }

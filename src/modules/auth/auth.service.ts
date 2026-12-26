@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
+import { Prisma } from "@prisma/client";
 import bcrypt from "bcryptjs";
 import { logger } from "../../config/logger.js";
-import { pool } from "../../db/pool.js";
+import { prisma } from "../../db/prisma.js";
 import { redis } from "../../redis/client.js";
 import { REDIS_KEYS } from "../../redis/keys.js";
 import { MailService } from "../mail/mail.service.js";
@@ -48,28 +49,40 @@ async function issueSession(user: AuthUser): Promise<AuthResponseDto> {
 export async function register(input: RegisterDto): Promise<AuthResponseDto> {
   const passwordHash = await bcrypt.hash(input.password, 12);
   try {
-    const result = await pool.query<AuthUser>(
-      `INSERT INTO users (name, email, password_hash)
-       VALUES ($1, $2, $3)
-       RETURNING id, name, email, role`,
-      [input.name, input.email, passwordHash],
-    );
-    const user = result.rows[0]!;
+    const user = await prisma.user.create({
+      data: {
+        name: input.name,
+        email: input.email,
+        passwordHash,
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+      },
+    });
     return await issueSession(user);
   } catch (error) {
-    if ((error as { code?: string }).code === "23505")
+    if ((error as { code?: string } | null)?.code === "P2002") {
       throw conflict("An account with this email already exists");
+    }
     throw error;
   }
 }
 
 export async function login(input: LoginDto): Promise<AuthResponseDto> {
-  const result = await pool.query<AuthUser & { password_hash: string }>(
-    "SELECT id, name, email, role, password_hash FROM users WHERE email = $1",
-    [input.email],
-  );
-  const user = result.rows[0];
-  if (!user || !(await bcrypt.compare(input.password, user.password_hash)))
+  const user = await prisma.user.findUnique({
+    where: { email: input.email },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+      passwordHash: true,
+    },
+  });
+  if (!user || !(await bcrypt.compare(input.password, user.passwordHash)))
     throw unauthorized("Invalid email or password");
   const publicUser: AuthUser = {
     id: user.id,
@@ -87,11 +100,15 @@ export async function refresh(input: RefreshDto): Promise<AuthResponseDto> {
 
   await redis.del(key);
 
-  const result = await pool.query<AuthUser>(
-    "SELECT id, name, email, role FROM users WHERE id = $1",
-    [userId],
-  );
-  const user = result.rows[0];
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+    },
+  });
   if (!user) throw unauthorized("User no longer exists");
   return await issueSession(user);
 }
@@ -102,21 +119,24 @@ export async function logout(refreshToken?: string): Promise<void> {
 }
 
 export async function getMe(userId: string): Promise<AuthUser> {
-  const result = await pool.query<AuthUser>(
-    "SELECT id, name, email, role FROM users WHERE id = $1",
-    [userId],
-  );
-  const user = result.rows[0];
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+    },
+  });
   if (!user) throw notFound("User not found");
   return user;
 }
 
 export async function forgotPassword(input: ForgotPasswordDto): Promise<void> {
-  const result = await pool.query<{ id: string; name: string; email: string }>(
-    "SELECT id, name, email FROM users WHERE email = $1",
-    [input.email],
-  );
-  const user = result.rows[0];
+  const user = await prisma.user.findUnique({
+    where: { email: input.email },
+    select: { id: true, name: true, email: true },
+  });
   if (!user) return;
 
   const token = randomBytes(32).toString("hex");
@@ -151,11 +171,11 @@ export async function resetPassword(input: ResetPasswordDto): Promise<void> {
   if (!userId) throw badRequest("Invalid or expired password reset token");
 
   const passwordHash = await bcrypt.hash(input.password, 12);
-  const updated = await pool.query(
-    "UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2",
-    [passwordHash, userId],
-  );
-  if (!updated.rowCount) throw notFound("User not found");
+  const updated = await prisma.user.updateMany({
+    where: { id: userId },
+    data: { passwordHash },
+  });
+  if (!updated.count) throw notFound("User not found");
   await redis.del(key);
 }
 
@@ -163,32 +183,26 @@ export async function updateProfile(
   userId: string,
   input: UpdateProfileDto,
 ): Promise<AuthUser> {
-  const fields: string[] = [];
-  const values: unknown[] = [];
+  const data: Prisma.UserUpdateInput = {};
+  if (input.name !== undefined) data.name = input.name;
+  if (input.email !== undefined) data.email = input.email;
 
-  if (input.name !== undefined) {
-    values.push(input.name);
-    fields.push(`name = $${values.length}`);
-  }
-  if (input.email !== undefined) {
-    values.push(input.email);
-    fields.push(`email = $${values.length}`);
-  }
-
-  values.push(userId);
   try {
-    const result = await pool.query<AuthUser>(
-      `UPDATE users SET ${fields.join(", ")}, updated_at = NOW()
-       WHERE id = $${values.length}
-       RETURNING id, name, email, role`,
-      values,
-    );
-    const user = result.rows[0];
-    if (!user) throw notFound("User not found");
-    return user;
+    return await prisma.user.update({
+      where: { id: userId },
+      data,
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+      },
+    });
   } catch (error) {
-    if ((error as { code?: string }).code === "23505")
+    const code = (error as { code?: string } | null)?.code;
+    if (code === "P2002")
       throw conflict("An account with this email already exists");
+    if (code === "P2025") throw notFound("User not found");
     throw error;
   }
 }
