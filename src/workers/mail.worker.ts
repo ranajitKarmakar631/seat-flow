@@ -2,7 +2,7 @@ import { env } from "../config/env.js";
 import { logger } from "../config/logger.js";
 import {
   claimOutboxBatch,
-  claimOutboxById,
+  claimOutboxByIds,
 } from "../modules/mail/mail.outbox.js";
 import { MailService } from "../modules/mail/mail.service.js";
 import { redis } from "../redis/client.js";
@@ -15,17 +15,17 @@ export async function processMailOutboxCycle(): Promise<number> {
   const mail = MailService.getInstance();
   let processed = 0;
 
-  // 1. Drain fast-path Redis notifications first.
-  for (let i = 0; i < 50; i += 1) {
-    if (stopping) break;
-    const outboxId = await redis.rpop(REDIS_KEYS.mailQueue);
-    if (!outboxId) break;
-
-    const row = await claimOutboxById(outboxId, env.MAIL_LOCK_TTL_MS);
-    if (!row) continue;
-
-    await mail.deliverOutboxRow(row);
-    processed += 1;
+  // 1. Drain fast-path Redis notifications in a single batch.
+  if (!stopping) {
+    const outboxIds = await redis.rpop(REDIS_KEYS.mailQueue, 50);
+    if (Array.isArray(outboxIds) && outboxIds.length > 0) {
+      const claimed = await claimOutboxByIds(outboxIds, env.MAIL_LOCK_TTL_MS);
+      for (const row of claimed) {
+        if (stopping) break;
+        await mail.deliverOutboxRow(row);
+        processed += 1;
+      }
+    }
   }
 
   // 2. Sweep PostgreSQL outbox for any missed Redis pushes, retries, or expired locks.

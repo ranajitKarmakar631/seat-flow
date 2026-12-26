@@ -11,18 +11,6 @@ import { newId } from "../../shared/ids.js";
 import { publishSeatUpdates } from "../../realtime/socket.js";
 import { sumMinorUnits } from "../../shared/money.js";
 
-interface RefreshedSeat {
-  id: string;
-  status: string;
-  priceMinor: bigint;
-  venueSeat: {
-    section: string;
-    rowLabel: string;
-    seatNumber: string;
-    seatType: string;
-  };
-}
-
 function serializeBookingRecord(booking: {
   id: string;
   userId: string;
@@ -89,10 +77,31 @@ export async function createSeatHold(
     });
     if (!event) throw notFound("Published upcoming event not found");
 
-    // Lock the requested event_seats rows in deterministic order to prevent concurrent double-booking.
-    const locked = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT es.id
+    const now = new Date();
+    // Lock requested event_seats rows in deterministic order and load pricing + venue seat metadata in one query.
+    const locked = await tx.$queryRaw<
+      Array<{
+        id: string;
+        status: string;
+        price_minor: bigint;
+        hold_expires_at: Date | null;
+        section: string;
+        row_label: string;
+        seat_number: string;
+        seat_type: string;
+      }>
+    >`
+      SELECT
+        es.id,
+        es.status,
+        es.price_minor,
+        es.hold_expires_at,
+        vs.section,
+        vs.row_label,
+        vs.seat_number,
+        vs.seat_type
       FROM event_seats es
+      JOIN venue_seats vs ON vs.id = es.venue_seat_id
       WHERE es.event_id = ${eventId}::uuid
         AND es.id = ANY(${seatIds}::uuid[])
       ORDER BY es.id
@@ -101,51 +110,21 @@ export async function createSeatHold(
     if (locked.length !== seatIds.length)
       throw notFound("One or more seats do not belong to this event");
 
-    const now = new Date();
-    await tx.eventSeat.updateMany({
-      where: {
-        eventId,
-        id: { in: seatIds },
-        status: "HELD",
-        holdExpiresAt: { lte: now },
-      },
-      data: {
-        status: "AVAILABLE",
-        heldBy: null,
-        bookingId: null,
-        holdExpiresAt: null,
-      },
-    });
-
-    const refreshed = await tx.eventSeat.findMany({
-      where: {
-        eventId,
-        id: { in: seatIds },
-      },
-      include: {
-        venueSeat: {
-          select: {
-            section: true,
-            rowLabel: true,
-            seatNumber: true,
-            seatType: true,
-          },
-        },
-      },
-      orderBy: { id: "asc" },
-    });
-
-    const unavailable = refreshed.filter(
-      (seat: RefreshedSeat) => seat.status !== "AVAILABLE",
+    const unavailable = locked.filter(
+      (seat) =>
+        !(
+          seat.status === "AVAILABLE" ||
+          (seat.status === "HELD" &&
+            seat.hold_expires_at !== null &&
+            seat.hold_expires_at <= now)
+        ),
     );
     if (unavailable.length)
       throw conflict("One or more selected seats are no longer available", {
-        unavailableSeatIds: unavailable.map((s: RefreshedSeat) => s.id),
+        unavailableSeatIds: unavailable.map((s) => s.id),
       });
 
-    const total = sumMinorUnits(
-      refreshed.map((seat: RefreshedSeat) => seat.priceMinor),
-    );
+    const total = sumMinorUnits(locked.map((seat) => seat.price_minor));
     if (total > BigInt(Number.MAX_SAFE_INTEGER))
       throw conflict("Booking total exceeds supported amount range");
 
@@ -176,15 +155,15 @@ export async function createSeatHold(
     });
 
     await tx.bookingItem.createMany({
-      data: refreshed.map((seat: RefreshedSeat) => ({
+      data: locked.map((seat) => ({
         bookingId,
         eventSeatId: seat.id,
-        priceMinor: seat.priceMinor,
+        priceMinor: seat.price_minor,
         seatSnapshot: {
-          section: seat.venueSeat.section,
-          row: seat.venueSeat.rowLabel,
-          seatNumber: seat.venueSeat.seatNumber,
-          seatType: seat.venueSeat.seatType,
+          section: seat.section,
+          row: seat.row_label,
+          seatNumber: seat.seat_number,
+          seatType: seat.seat_type,
         },
       })),
     });

@@ -17,6 +17,15 @@ export async function createPaymentIntent(bookingId: string, userId: string) {
       totalAmountMinor: true,
       currency: true,
       expiresAt: true,
+      payment: {
+        select: {
+          id: true,
+          provider: true,
+          providerPaymentId: true,
+          clientSecret: true,
+          status: true,
+        },
+      },
     },
   });
   if (!booking) throw notFound("Booking not found");
@@ -29,9 +38,7 @@ export async function createPaymentIntent(bookingId: string, userId: string) {
     throw conflict("This reservation is no longer payable");
   }
 
-  const existing = await prisma.payment.findUnique({
-    where: { bookingId },
-  });
+  const existing = booking.payment;
   if (existing) {
     if (existing.status !== "INITIATED")
       throw conflict("This payment attempt is no longer active");
@@ -229,22 +236,22 @@ export async function processPaymentEvent(input: {
 
     if (input.eventType === "payment_intent.payment_failed") {
       if (booking.status === "PENDING_PAYMENT") {
-        const heldSeats = await tx.eventSeat.findMany({
-          where: { bookingId: booking.id, status: "HELD" },
-          select: { id: true, eventId: true },
-        });
-        await tx.eventSeat.updateMany({
-          where: { bookingId: booking.id, status: "HELD" },
-          data: {
-            status: "AVAILABLE",
-            heldBy: null,
-            bookingId: null,
-            holdExpiresAt: null,
-          },
-        });
+        const releasedSeats = await tx.$queryRaw<
+          Array<{ id: string; event_id: string }>
+        >`
+          UPDATE event_seats
+          SET status = 'AVAILABLE',
+              held_by = NULL,
+              booking_id = NULL,
+              hold_expires_at = NULL,
+              updated_at = NOW()
+          WHERE booking_id = ${booking.id}::uuid
+            AND status = 'HELD'
+          RETURNING id, event_id
+        `;
         updates.push(
-          ...heldSeats.map((row: { id: string; eventId: string }) => ({
-            eventId: row.eventId,
+          ...releasedSeats.map((row) => ({
+            eventId: row.event_id,
             seatId: row.id,
             status: "AVAILABLE",
           })),
@@ -269,26 +276,39 @@ export async function processPaymentEvent(input: {
       return { duplicate: false, updates, refund: null };
     }
 
-    const heldSeats = await tx.$queryRaw<
-      Array<{ id: string; event_id: string }>
+    const bookingItems = await tx.$queryRaw<
+      Array<{
+        booking_item_id: string;
+        seat_id: string;
+        event_id: string;
+        seat_booking_id: string | null;
+        seat_status: string;
+        held_by: string | null;
+      }>
     >`
-      SELECT es.id, es.event_id
-      FROM event_seats es
-      JOIN booking_items bi ON bi.event_seat_id = es.id
+      SELECT
+        bi.id AS booking_item_id,
+        es.id AS seat_id,
+        es.event_id,
+        es.booking_id AS seat_booking_id,
+        es.status AS seat_status,
+        es.held_by
+      FROM booking_items bi
+      JOIN event_seats es ON es.id = bi.event_seat_id
       WHERE bi.booking_id = ${booking.id}::uuid
-        AND es.booking_id = ${booking.id}::uuid
-        AND es.status = 'HELD'
-        AND es.held_by = ${booking.user_id}::uuid
+      ORDER BY es.id
       FOR UPDATE OF es
     `;
-    const itemCount = await tx.bookingItem.count({
-      where: { bookingId: booking.id },
-    });
     const reservationStillValid =
       booking.status === "PENDING_PAYMENT" &&
       new Date(booking.expires_at).getTime() > Date.now() &&
-      itemCount > 0 &&
-      heldSeats.length === itemCount;
+      bookingItems.length > 0 &&
+      bookingItems.every(
+        (row) =>
+          row.seat_booking_id === booking.id &&
+          row.seat_status === "HELD" &&
+          row.held_by === booking.user_id,
+      );
 
     if (reservationStillValid) {
       await tx.eventSeat.updateMany({
@@ -311,29 +331,18 @@ export async function processPaymentEvent(input: {
         data: { status: "SUCCEEDED" },
       });
 
-      const items = await tx.bookingItem.findMany({
-        where: { bookingId: booking.id },
-        select: {
-          id: true,
-          eventSeat: { select: { id: true, eventId: true } },
-        },
-      });
       updates.push(
-        ...items.map(
-          (item: { id: string; eventSeat: { id: string; eventId: string } }) => ({
-            eventId: item.eventSeat.eventId,
-            seatId: item.eventSeat.id,
-            status: "BOOKED",
-          }),
-        ),
+        ...bookingItems.map((item) => ({
+          eventId: item.event_id,
+          seatId: item.seat_id,
+          status: "BOOKED",
+        })),
       );
       await tx.issuedTicket.createMany({
-        data: items.map(
-          (item: { id: string; eventSeat: { id: string; eventId: string } }) => ({
-            bookingItemId: item.id,
-            ticketCode: newTicketCode(),
-          }),
-        ),
+        data: bookingItems.map((item) => ({
+          bookingItemId: item.booking_item_id,
+          ticketCode: newTicketCode(),
+        })),
         skipDuplicates: true,
       });
 

@@ -94,7 +94,6 @@ export async function listEvents(filters: ListEventFilters) {
         venue: {
           select: { id: true, name: true, city: true, country: true },
         },
-        _count: { select: { eventSeats: true } },
       },
       orderBy: { startsAt: "asc" },
       take: filters.limit,
@@ -103,26 +102,27 @@ export async function listEvents(filters: ListEventFilters) {
   ]);
 
   const eventIds = events.map((event: { id: string }) => event.id);
-  const availableCounts = eventIds.length
-    ? await prisma.eventSeat.groupBy({
-        by: ["eventId"],
-        where: {
-          eventId: { in: eventIds },
-          OR: [
-            { status: "AVAILABLE" },
-            { status: "HELD", holdExpiresAt: { lte: now } },
-          ],
-        },
-        _count: { _all: true },
-      })
+  const seatStats = eventIds.length
+    ? await prisma.$queryRaw<
+        Array<{ event_id: string; total_seats: number; available_seats: number }>
+      >`
+        SELECT
+          event_id,
+          COUNT(*)::int AS total_seats,
+          COUNT(*) FILTER (
+            WHERE status = 'AVAILABLE'
+               OR (status = 'HELD' AND hold_expires_at <= ${now})
+          )::int AS available_seats
+        FROM event_seats
+        WHERE event_id = ANY(${eventIds}::uuid[])
+        GROUP BY event_id
+      `
     : [];
-  const availableByEvent = new Map<string, number>(
-    availableCounts.map(
-      (row: { eventId: string; _count: { _all: number } }) => [
-        row.eventId,
-        row._count._all,
-      ],
-    ),
+  const statsByEvent = new Map(
+    seatStats.map((row) => [
+      row.event_id,
+      { total: row.total_seats, available: row.available_seats },
+    ]),
   );
 
   return {
@@ -142,23 +142,25 @@ export async function listEvents(filters: ListEventFilters) {
           city: string;
           country: string;
         };
-        _count: { eventSeats: number };
-      }) => ({
-        id: event.id,
-        name: event.name,
-        description: event.description,
-        category: event.category,
-        performer_name: event.performerName,
-        starts_at: event.startsAt,
-        ends_at: event.endsAt,
-        currency: event.currency,
-        venue_id: event.venue.id,
-        venue_name: event.venue.name,
-        city: event.venue.city,
-        country: event.venue.country,
-        total_seats: event._count.eventSeats,
-        available_seats: availableByEvent.get(event.id) ?? 0,
-      }),
+      }) => {
+        const stats = statsByEvent.get(event.id);
+        return {
+          id: event.id,
+          name: event.name,
+          description: event.description,
+          category: event.category,
+          performer_name: event.performerName,
+          starts_at: event.startsAt,
+          ends_at: event.endsAt,
+          currency: event.currency,
+          venue_id: event.venue.id,
+          venue_name: event.venue.name,
+          city: event.venue.city,
+          country: event.venue.country,
+          total_seats: stats?.total ?? 0,
+          available_seats: stats?.available ?? 0,
+        };
+      },
     ),
     page: filters.page,
     limit: filters.limit,

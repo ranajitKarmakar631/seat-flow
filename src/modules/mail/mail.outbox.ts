@@ -111,20 +111,22 @@ export async function claimOutboxById(
   return result.rows[0] ?? null;
 }
 
-export async function claimOutboxBatch(
-  limit: number,
+export async function claimOutboxByIds(
+  outboxIds: string[],
   lockTtlMs: number,
 ): Promise<OutboxEmailRow[]> {
+  if (outboxIds.length === 0) return [];
   const lockSeconds = Math.max(1, Math.ceil(lockTtlMs / 1000));
   const result = await pool.query<OutboxEmailRow>(
-    `WITH due AS (
+    `WITH locked AS (
        SELECT id
        FROM email_outbox
-       WHERE (status = 'PENDING' AND next_attempt_at <= NOW())
-          OR (status = 'FAILED' AND attempts < max_attempts AND next_attempt_at <= NOW())
-          OR (status = 'SENDING' AND lock_expires_at <= NOW())
+       WHERE id = ANY($1::uuid[])
+         AND (
+           (status IN ('PENDING', 'FAILED') AND attempts < max_attempts AND next_attempt_at <= NOW())
+           OR (status = 'SENDING' AND lock_expires_at <= NOW())
+         )
        ORDER BY next_attempt_at ASC, created_at ASC
-       LIMIT $1
        FOR UPDATE SKIP LOCKED
      )
      UPDATE email_outbox eo
@@ -133,8 +135,56 @@ export async function claimOutboxBatch(
          lock_expires_at = NOW() + make_interval(secs => $2),
          attempts = eo.attempts + 1,
          updated_at = NOW()
-     FROM due
-     WHERE eo.id = due.id
+     FROM locked
+     WHERE eo.id = locked.id
+     RETURNING ${CLAIM_RETURNING.replaceAll("\n  ", "\n  eo.").replace("eo.\n", "")}`,
+    [outboxIds, lockSeconds],
+  );
+  return result.rows;
+}
+
+export async function claimOutboxBatch(
+  limit: number,
+  lockTtlMs: number,
+): Promise<OutboxEmailRow[]> {
+  const lockSeconds = Math.max(1, Math.ceil(lockTtlMs / 1000));
+  const result = await pool.query<OutboxEmailRow>(
+    `WITH due AS (
+       (
+         SELECT id, next_attempt_at AS sort_at, created_at
+         FROM email_outbox
+         WHERE status IN ('PENDING', 'FAILED')
+           AND attempts < max_attempts
+           AND next_attempt_at <= NOW()
+         ORDER BY next_attempt_at ASC, created_at ASC
+         LIMIT $1
+       )
+       UNION ALL
+       (
+         SELECT id, lock_expires_at AS sort_at, created_at
+         FROM email_outbox
+         WHERE status = 'SENDING'
+           AND lock_expires_at <= NOW()
+         ORDER BY lock_expires_at ASC, created_at ASC
+         LIMIT $1
+       )
+       ORDER BY sort_at ASC, created_at ASC
+       LIMIT $1
+     ),
+     locked AS (
+       SELECT eo.id
+       FROM due
+       JOIN email_outbox eo ON eo.id = due.id
+       FOR UPDATE OF eo SKIP LOCKED
+     )
+     UPDATE email_outbox eo
+     SET status = 'SENDING',
+         lock_token = gen_random_uuid(),
+         lock_expires_at = NOW() + make_interval(secs => $2),
+         attempts = eo.attempts + 1,
+         updated_at = NOW()
+     FROM locked
+     WHERE eo.id = locked.id
      RETURNING ${CLAIM_RETURNING.replaceAll("\n  ", "\n  eo.").replace("eo.\n", "")}`,
     [limit, lockSeconds],
   );
